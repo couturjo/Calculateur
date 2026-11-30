@@ -1627,6 +1627,9 @@ function pickLockLabel(year){
 }
 
 
+let sbUser = null;
+let sbMember = null;
+
 const dgSelect = document.getElementById('dgSelect');
 Object.keys(RAW_DATA.rosters).forEach(dg=>{
   const opt = document.createElement('option');
@@ -3875,9 +3878,6 @@ document.getElementById('stTradeTopBtn').addEventListener('click', ()=>{
 const SB_URL = 'https://hjmqcbnuujknzzhthmwt.supabase.co';
 const SB_PUBLISHABLE_KEY = 'sb_publishable_ABP9um_VCZf2NAE-JfwZuA_20Q8BkJ0';
 const sb = window.supabase.createClient(SB_URL, SB_PUBLISHABLE_KEY);
-let sbUser = null;
-let sbMember = null;
-
 function sbMessage(message, error=false){
   const el=document.getElementById('sbLoginMessage');
   if(el) { el.textContent=message; el.style.color=error?'#ff9b9b':'#ffd27a'; }
