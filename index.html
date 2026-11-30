@@ -1126,7 +1126,7 @@ body.login-locked{height:100%;width:100%;}
           <div><label for="coachNameInput">Nom de l’entraîneur (facultatif)</label><input type="text" id="coachNameInput" maxlength="70" placeholder="Nom de l’entraîneur"></div>
           <input type="file" id="coachPhotoInput" accept="image/*">
           <div class="coach-upload-actions"><button type="button" class="primary" id="coachPhotoChoose">＋ Ajouter une photo</button><button type="button" class="ghost" id="coachPhotoRemove">Retirer</button></div>
-          <div class="coach-local-note">La photo et le nom sont conservés dans le navigateur de cet appareil, séparément pour chaque DG. Le téléversement vers un espace partagé sera à prévoir avant une utilisation multiappareils.</div>
+          <div class="coach-local-note">Les photos et les noms sont partagés avec tous les membres du pool. Seul le DG concerné et les administrateurs peuvent les modifier.</div>
         </div>
       </div>
     </details>
@@ -2665,55 +2665,139 @@ function currentAav(p){
 function displayPlayerName(name){ return name === 'Matvei Michkov' || name === 'Ivan Demidov' ? name + ' 🍟' : name; }
 
 const COACH_STORAGE_PREFIX = 'poolChampionsCoach_';
+const COACH_BUCKET = 'coach-photos';
+const coachProfileCache = Object.create(null);
+const coachProfileLoads = Object.create(null);
 function coachStorageKey(dg){ return COACH_STORAGE_PREFIX + encodeURIComponent(dg || ''); }
+function coachCanEdit(dg){
+  return !!(sbUser && sbMember && (sbMember.role==='admin' || sbMember.dg_name===dg));
+}
+function coachPublicUrl(path,updatedAt){
+  if(!path) return '';
+  const {data}=sb.storage.from(COACH_BUCKET).getPublicUrl(path);
+  const stamp=updatedAt ? new Date(updatedAt).getTime() : Date.now();
+  return data.publicUrl+(data.publicUrl.includes('?')?'&':'?')+'v='+stamp;
+}
 function renderCoachPhoto(){
   const img=document.getElementById('coachPhotoPreview');
   const placeholder=document.getElementById('coachPhotoPlaceholder');
   const nameInput=document.getElementById('coachNameInput');
   if(!img||!placeholder||!nameInput) return;
-  let saved={};
-  try{ saved=JSON.parse(localStorage.getItem(coachStorageKey(state.dg))||'{}'); }catch(e){ saved={}; }
-  const photo=typeof saved.photo==='string'?saved.photo:'';
+  const saved=coachProfileCache[state.dg]||{};
+  const photo=typeof saved.photoUrl==='string'?saved.photoUrl:'';
   img.hidden=!photo;
   placeholder.hidden=!!photo;
   if(photo && img.src!==photo) img.src=photo;
   if(!photo) img.removeAttribute('src');
-  if(document.activeElement!==nameInput) nameInput.value=saved.name||'';
-  const remove=document.getElementById('coachPhotoRemove');
-  if(remove) remove.disabled=!photo && !saved.name;
+  if(document.activeElement!==nameInput) nameInput.value=saved.coach_name||'';
+  const editable=coachCanEdit(state.dg);
+  nameInput.disabled=!editable;
+  document.getElementById('coachPhotoChoose').disabled=!editable;
+  document.getElementById('coachPhotoRemove').disabled=!editable||(!photo&&!saved.coach_name);
+  const note=document.querySelector('#tabEffectifs .coach-local-note');
+  if(note) note.textContent=editable
+    ? 'Les modifications sont partagées avec tous les membres du pool. Vous pouvez remplacer ou retirer la photo de cette franchise.'
+    : 'Photo et nom visibles par tous les membres du pool. Seul le DG concerné et les administrateurs peuvent les modifier.';
 }
-function saveCoachName(){
-  const key=coachStorageKey(state.dg);
-  let saved={};
-  try{ saved=JSON.parse(localStorage.getItem(key)||'{}'); }catch(e){ saved={}; }
-  saved.name=document.getElementById('coachNameInput').value.trim();
-  try{ localStorage.setItem(key,JSON.stringify(saved)); }catch(e){ toast('Impossible de sauvegarder le nom dans ce navigateur.'); }
+async function saveCoachProfile(values){
+  if(!coachCanEdit(state.dg)) throw new Error("Vous n'avez pas l'autorisation de modifier cet entraîneur.");
+  const payload={
+    dg_name:state.dg,
+    coach_name:values.coach_name||'',
+    photo_path:values.photo_path||null,
+    updated_by:sbUser.id,
+    updated_at:new Date().toISOString()
+  };
+  const {error}=await sb.from('dg_coaches').upsert(payload,{onConflict:'dg_name'});
+  if(error) throw error;
+  const prior=coachProfileCache[state.dg]||{};
+  coachProfileCache[state.dg]={
+    ...prior,
+    coach_name:payload.coach_name,
+    photo_path:payload.photo_path,
+    updated_at:payload.updated_at,
+    photoUrl:payload.photo_path?coachPublicUrl(payload.photo_path,payload.updated_at):''
+  };
   renderCoachPhoto();
 }
-document.getElementById('coachPhotoChoose').addEventListener('click',()=>document.getElementById('coachPhotoInput').click());
+async function ensureCoachProfile(dg){
+  if(!sbUser||!sbMember||coachProfileCache[dg]?.loaded||coachProfileLoads[dg]) return coachProfileLoads[dg];
+  coachProfileLoads[dg]=(async()=>{
+    try{
+      const {data,error}=await sb.from('dg_coaches').select('dg_name,coach_name,photo_path,updated_at').eq('dg_name',dg).maybeSingle();
+      if(error) throw error;
+      if(data){
+        coachProfileCache[dg]={...data,photoUrl:data.photo_path?coachPublicUrl(data.photo_path,data.updated_at):'',loaded:true};
+      }else{
+        let legacy={};
+        try{legacy=JSON.parse(localStorage.getItem(coachStorageKey(dg))||'{}');}catch(e){legacy={};}
+        if(coachCanEdit(dg)&&(legacy.photo||legacy.name)){
+          let photoPath=null;
+          if(typeof legacy.photo==='string'&&legacy.photo.startsWith('data:image/')){
+            const blob=await (await fetch(legacy.photo)).blob();
+            photoPath=dg+'/coach.jpg';
+            const {error:uploadError}=await sb.storage.from(COACH_BUCKET).upload(photoPath,blob,{contentType:'image/jpeg',upsert:true,cacheControl:'3600'});
+            if(uploadError) throw uploadError;
+          }
+          const payload={dg_name:dg,coach_name:legacy.name||'',photo_path:photoPath,updated_by:sbUser.id};
+          const {data:inserted,error:insertError}=await sb.from('dg_coaches').upsert(payload,{onConflict:'dg_name'}).select('dg_name,coach_name,photo_path,updated_at').single();
+          if(insertError) throw insertError;
+          coachProfileCache[dg]={...inserted,photoUrl:inserted.photo_path?coachPublicUrl(inserted.photo_path,inserted.updated_at):'',loaded:true};
+          toast('Ancienne photo de l’entraîneur transférée dans le partage du pool.');
+        }else{
+          coachProfileCache[dg]={dg_name:dg,coach_name:'',photo_path:null,photoUrl:'',loaded:true};
+        }
+      }
+    }catch(err){
+      console.error('Chargement entraîneur partagé:',err);
+      toast('Impossible de charger la photo de l’entraîneur : '+(err.message||err));
+    }finally{
+      delete coachProfileLoads[dg];
+      if(state.dg===dg) renderCoachPhoto();
+    }
+  })();
+  return coachProfileLoads[dg];
+}
+async function saveCoachName(){
+  try{
+    await saveCoachProfile({...(coachProfileCache[state.dg]||{}),coach_name:document.getElementById('coachNameInput').value.trim()});
+    toast('Nom de l’entraîneur enregistré et partagé pour '+state.dg+'.');
+  }catch(e){toast('Impossible d’enregistrer le nom : '+(e.message||e));}
+}
+document.getElementById('coachPhotoChoose').addEventListener('click',()=>{
+  if(coachCanEdit(state.dg)) document.getElementById('coachPhotoInput').click();
+});
 document.getElementById('coachPhotoInput').addEventListener('change',e=>{
   const file=e.target.files&&e.target.files[0];
   if(!file) return;
   if(!file.type.startsWith('image/')){toast('Veuillez choisir un fichier image.');e.target.value='';return;}
+  if(!coachCanEdit(state.dg)){toast("Vous ne pouvez pas modifier l'entraîneur de ce DG.");e.target.value='';return;}
+  const dgAtSelection=state.dg;
   const reader=new FileReader();
   reader.onerror=()=>toast('Impossible de lire cette image.');
   reader.onload=()=>{
     const source=new Image();
     source.onerror=()=>toast('Cette image ne peut pas être affichée.');
-    source.onload=()=>{
-      const max=1400, scale=Math.min(1,max/Math.max(source.naturalWidth,source.naturalHeight));
-      const canvas=document.createElement('canvas');
-      canvas.width=Math.max(1,Math.round(source.naturalWidth*scale));
-      canvas.height=Math.max(1,Math.round(source.naturalHeight*scale));
-      const ctx=canvas.getContext('2d');
-      ctx.drawImage(source,0,0,canvas.width,canvas.height);
-      const photo=canvas.toDataURL('image/jpeg',0.82);
-      const key=coachStorageKey(state.dg);
-      let saved={};
-      try{saved=JSON.parse(localStorage.getItem(key)||'{}');}catch(err){saved={};}
-      saved.photo=photo;
-      try{localStorage.setItem(key,JSON.stringify(saved));renderCoachPhoto();toast('Photo de l’entraîneur enregistrée pour '+state.dg+'.');}
-      catch(err){toast('Espace de stockage du navigateur insuffisant. Essayez une image plus petite.');}
+    source.onload=async()=>{
+      try{
+        const max=1400,scale=Math.min(1,max/Math.max(source.naturalWidth,source.naturalHeight));
+        const canvas=document.createElement('canvas');
+        canvas.width=Math.max(1,Math.round(source.naturalWidth*scale));
+        canvas.height=Math.max(1,Math.round(source.naturalHeight*scale));
+        canvas.getContext('2d').drawImage(source,0,0,canvas.width,canvas.height);
+        const blob=await new Promise((resolve,reject)=>canvas.toBlob(v=>v?resolve(v):reject(new Error('Conversion de la photo impossible.')),'image/jpeg',0.82));
+        const path=dgAtSelection+'/coach.jpg';
+        const {error}=await sb.storage.from(COACH_BUCKET).upload(path,blob,{contentType:'image/jpeg',upsert:true,cacheControl:'3600'});
+        if(error) throw error;
+        const current=coachProfileCache[dgAtSelection]||{};
+        const {error:saveError}=await sb.from('dg_coaches').upsert({
+          dg_name:dgAtSelection,coach_name:current.coach_name||'',photo_path:path,updated_by:sbUser.id,updated_at:new Date().toISOString()
+        },{onConflict:'dg_name'});
+        if(saveError) throw saveError;
+        coachProfileCache[dgAtSelection]={...current,dg_name:dgAtSelection,photo_path:path,updated_at:new Date().toISOString(),photoUrl:coachPublicUrl(path,Date.now()),loaded:true};
+        if(state.dg===dgAtSelection) renderCoachPhoto();
+        toast('Photo de l’entraîneur partagée avec tous les membres pour '+dgAtSelection+'.');
+      }catch(err){toast('Échec du téléversement : '+(err.message||err));}
     };
     source.src=reader.result;
   };
@@ -2722,16 +2806,28 @@ document.getElementById('coachPhotoInput').addEventListener('change',e=>{
 });
 document.getElementById('coachNameInput').addEventListener('change',saveCoachName);
 document.getElementById('coachNameInput').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();saveCoachName();}});
-document.getElementById('coachPhotoRemove').addEventListener('click',()=>{
-  const key=coachStorageKey(state.dg);
-  let saved={};
-  try{saved=JSON.parse(localStorage.getItem(key)||'{}');}catch(e){saved={};}
-  delete saved.photo;delete saved.name;
-  try{localStorage.setItem(key,JSON.stringify(saved));document.getElementById('coachNameInput').value='';renderCoachPhoto();toast('Photo et nom retirés pour '+state.dg+'.');}
-  catch(e){toast('Impossible de modifier le stockage local.');}
+document.getElementById('coachPhotoRemove').addEventListener('click',async()=>{
+  const dg=state.dg;
+  if(!coachCanEdit(dg)) return;
+  if(!confirm('Retirer la photo et le nom de l’entraîneur de '+dg+' pour tous les membres?')) return;
+  const current=coachProfileCache[dg]||{};
+  try{
+    if(current.photo_path){
+      const {error}=await sb.storage.from(COACH_BUCKET).remove([current.photo_path]);
+      if(error) throw error;
+    }
+    const {error}=await sb.from('dg_coaches').delete().eq('dg_name',dg);
+    if(error) throw error;
+    delete coachProfileCache[dg];
+    coachProfileCache[dg]={dg_name:dg,coach_name:'',photo_path:null,photoUrl:'',loaded:true};
+    document.getElementById('coachNameInput').value='';
+    renderCoachPhoto();
+    toast('Photo et nom retirés pour '+dg+'.');
+  }catch(err){toast('Impossible de retirer cet entraîneur : '+(err.message||err));}
 });
 
 function render(){
+  if(sbUser && sbMember && !coachProfileCache[state.dg]?.loaded) ensureCoachProfile(state.dg);
   renderCoachPhoto();
   const roster = state.roster[state.dg] || [];
   const boards = { F: document.getElementById('boardF'), D: document.getElementById('boardD'), G: document.getElementById('boardG') };
