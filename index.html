@@ -2693,7 +2693,7 @@ function renderCoachPhoto(){
   if(photo && img.src!==photo) img.src=photo;
   if(!photo) img.removeAttribute('src');
   if(document.activeElement!==nameInput) nameInput.value=saved.coach_name||'';
-  const editable=coachCanEdit(state.dg);
+  const editable=coachCanEdit(state.dg)&&!!saved.loaded;
   nameInput.disabled=!editable;
   document.getElementById('coachPhotoChoose').disabled=!editable;
   document.getElementById('coachPhotoRemove').disabled=!editable||(!photo&&!saved.coach_name);
